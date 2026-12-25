@@ -15,6 +15,7 @@ struct SyncPageView: View {
     @State private var showCode = false
     @State private var scanError: String?
     @State private var scannerPresented = false
+    @State private var manualAddress = ""
 
     var body: some View {
         let sync = session.view?.sync ?? .empty
@@ -62,10 +63,13 @@ struct SyncPageView: View {
             SyncCodeSheet(sync: sync)
         }
         .sheet(isPresented: $scannerPresented) {
-            QRScannerView { code in
-                scannerPresented = false
-                handleScan(code)
-            }
+            QRScannerView(
+                onScan: { code in
+                    scannerPresented = false
+                    handleScan(code)
+                },
+                onCancel: { scannerPresented = false }
+            )
             .ignoresSafeArea()
         }
     }
@@ -88,12 +92,47 @@ struct SyncPageView: View {
                         if granted {
                             scannerPresented = true
                         } else {
-                            scanError = "没有相机权限就扫不了码 —— 对方页面上的地址可以直接照着输入，或让两台设备连同一个 Wi-Fi。"
+                            scanError = "没有相机权限就扫不了码 —— 可以在下面直接输入对方页面上的地址，或让两台设备连同一个 Wi-Fi。"
                         }
                     }
                 }
             }
             .padding(.horizontal, Spacing.xs)
+            HStack(spacing: Spacing.sm) {
+                ZStack(alignment: .leading) {
+                    if manualAddress.isEmpty {
+                        Text("或输入对方地址，如 192.168.1.20")
+                            .font(QuireType.caption)
+                            .foregroundColor(colors.textMuted)
+                            .padding(.horizontal, Spacing.md)
+                    }
+                    TextField("", text: $manualAddress)
+                        .font(QuireType.ui)
+                        .foregroundColor(colors.textPrimary)
+                        .tint(colors.accent)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .keyboardType(.URL)
+                        .padding(.horizontal, Spacing.md)
+                        .padding(.vertical, 8)
+                        .submitLabel(.go)
+                        .onSubmit { connectManual() }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: Radius.sm, style: .continuous)
+                        .stroke(colors.borderStrong, lineWidth: 1)
+                )
+                Button("连接") { connectManual() }
+                    .font(QuireType.ui)
+                    .foregroundColor(manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? colors.textMuted : colors.accentText)
+                    .buttonStyle(.plain)
+                    .disabled(manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, Spacing.xs)
+            Text("首次同步请在系统提示里允许「本地网络」；如果之前点过不允许，请到 设置 → 隐私与安全性 → 本地网络 重新打开 Quire。")
+                .font(QuireType.caption)
+                .foregroundColor(colors.textMuted)
+                .padding(.horizontal, Spacing.xs)
             if let why = scanError {
                 Text(why)
                     .font(QuireType.caption)
@@ -104,6 +143,17 @@ struct SyncPageView: View {
         }
         .padding(.horizontal, Spacing.sm)
         .padding(.vertical, 3)
+    }
+
+    private func connectManual() {
+        let address = manualAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty else {
+            scanError = "先输入另一台设备「同步」页上显示的地址"
+            return
+        }
+        scanError = nil
+        session.syncConnect(address)
+        manualAddress = ""
     }
 
     private func handleScan(_ code: String) {
@@ -190,6 +240,11 @@ struct SyncSelfView: View {
     let sync: SyncState
     @Environment(\.quireColors) private var colors
 
+    private var shownAddress: String {
+        let address = sync.selfAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        return address.isEmpty || address.hasPrefix(":") ? "未获取到局域网地址（检查 Wi-Fi）" : address
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("本机")
@@ -198,7 +253,7 @@ struct SyncSelfView: View {
             Text(sync.selfName.isEmpty ? "（未命名）" : sync.selfName)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundColor(colors.textPrimary)
-            Text("\(sync.selfAddress.isEmpty ? "未获取到局域网地址（检查 Wi-Fi）" : sync.selfAddress)  ·  ID: \(sync.selfId)")
+            Text("\(shownAddress)  ·  ID: \(sync.selfId)")
                 .font(QuireType.caption)
                 .foregroundColor(colors.textSecondary)
                 .lineLimit(2)
@@ -550,13 +605,21 @@ func qrImage(_ content: String, sizePx: CGFloat) -> UIImage? {
 struct SyncCodeSheet: View {
     let sync: SyncState
     @Environment(\.quireColors) private var colors
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         let payload = QrPayload.ofSelf(sync)
         VStack(alignment: .leading, spacing: Spacing.lg) {
-            Text("让另一台设备扫这个码")
-                .font(QuireType.h3)
-                .foregroundColor(colors.textPrimary)
+            HStack(alignment: .firstTextBaseline) {
+                Text("让另一台设备扫这个码")
+                    .font(QuireType.h3)
+                    .foregroundColor(colors.textPrimary)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .font(QuireType.ui)
+                    .foregroundColor(colors.accentText)
+                    .buttonStyle(.plain)
+            }
             if let payload = payload {
                 QrShareCardView(payload: payload)
             } else {
@@ -633,10 +696,12 @@ struct QrShareCardView: View {
 
 struct QRScannerView: UIViewControllerRepresentable {
     let onScan: (String) -> Void
+    let onCancel: () -> Void
 
     func makeUIViewController(context: Context) -> ScannerViewController {
         let controller = ScannerViewController()
         controller.onScan = onScan
+        controller.onCancel = onCancel
         return controller
     }
 
@@ -645,8 +710,11 @@ struct QRScannerView: UIViewControllerRepresentable {
 
 final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onScan: ((String) -> Void)?
+    var onCancel: (() -> Void)?
     private let session = AVCaptureSession()
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private let promptLabel = UILabel()
+    private let cancelButton = UIButton(type: .system)
     private var handled = false
 
     override func viewDidLoad() {
@@ -656,6 +724,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
+            addChrome()
             return
         }
         session.addInput(input)
@@ -674,6 +743,49 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         layer.frame = view.bounds
         view.layer.addSublayer(layer)
         previewLayer = layer
+        addChrome()
+    }
+
+    private func addChrome() {
+        promptLabel.text = "对准另一台设备出示的同步码"
+        promptLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        promptLabel.textColor = .white
+        promptLabel.textAlignment = .center
+        promptLabel.numberOfLines = 2
+        promptLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(promptLabel)
+
+        cancelButton.setTitle("取消", for: .normal)
+        cancelButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
+        cancelButton.setTitleColor(.white, for: .normal)
+        cancelButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        cancelButton.layer.cornerRadius = 18
+        cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+        cancelButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(cancelButton)
+
+        NSLayoutConstraint.activate([
+            cancelButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            cancelButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            cancelButton.widthAnchor.constraint(equalToConstant: 72),
+            cancelButton.heightAnchor.constraint(equalToConstant: 36),
+            promptLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
+            promptLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            promptLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -40),
+        ])
+    }
+
+    @objc private func cancelTapped() {
+        stopSession()
+        onCancel?()
+    }
+
+    private func stopSession() {
+        if session.isRunning {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.session.stopRunning()
+            }
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -692,11 +804,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if session.isRunning {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.session.stopRunning()
-            }
-        }
+        stopSession()
     }
 
     func metadataOutput(
@@ -709,11 +817,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
               object.type == .qr,
               let value = object.stringValue else { return }
         handled = true
-        if session.isRunning {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.session.stopRunning()
-            }
-        }
+        stopSession()
         onScan?(value)
     }
 }

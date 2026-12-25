@@ -488,6 +488,13 @@ pub enum Request {
         #[serde(default)]
         address: String,
     },
+    /// Connect to a device by its typed LAN address (`ip` or `ip:port`).
+    /// Fetches its card from `/sync/info` and then runs the same round a QR
+    /// scan does — the fallback when discovery and the camera are unavailable.
+    SyncConnect {
+        #[serde(default)]
+        address: String,
+    },
 }
 
 /// Whether a reply carries the full view.
@@ -1136,6 +1143,9 @@ impl Session {
             }
             Request::SyncTransport { wifi, kick } => {
                 self.on_wifi = wifi;
+                if let Some(s) = self.sync.as_mut() {
+                    s.set_wifi(wifi);
+                }
                 // `kick` is the caller's "round now" — both the transport *change*
                 // (Network.observe guards its own duplicates) and the shell's
                 // return-to-foreground catch-up, where the answer may already be
@@ -1178,6 +1188,10 @@ impl Session {
             }
             Request::SyncQrPull { id, name, address } => {
                 self.sync_qr_pull(&id, &name, &address)?;
+                Ok(Outcome::Full)
+            }
+            Request::SyncConnect { address } => {
+                self.sync_connect(&address)?;
                 Ok(Outcome::Full)
             }
         }

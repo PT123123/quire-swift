@@ -231,4 +231,7 @@ final class Bridge {
     func syncQrPull(id: String, name: String, address: String) -> Reply {
         send("syncQrPull", [("id", id), ("name", name), ("address", address)])
     }
+    func syncConnect(address: String) -> Reply {
+        send("syncConnect", [("address", address)])
+    }
 }

@@ -47,6 +47,10 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::net::UdpSocket;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+#[cfg(target_os = "ios")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "ios")]
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -215,6 +219,10 @@ pub struct Sync {
     /// so a device that was down when its peer wrote something finds out in
     /// seconds, not at the end of the first reconciliation minute.
     startup_synced: bool,
+    /// iOS: whether the shell last reported Wi-Fi, gating the unicast sweep
+    /// that stands in for broadcast/multicast discovery (no multicast entitlement).
+    #[cfg(target_os = "ios")]
+    wifi: Arc<AtomicBool>,
 }
 
 impl Sync {
@@ -245,10 +253,18 @@ impl Sync {
                 visible_online: HashSet::new(),
                 pending_shadows: HashMap::new(),
                 startup_synced: false,
+                #[cfg(target_os = "ios")]
+                wifi: Arc::new(AtomicBool::new(false)),
             };
         }
+        #[cfg(target_os = "ios")]
+        let wifi = Arc::new(AtomicBool::new(session.on_wifi));
+        #[cfg(target_os = "ios")]
+        let sweep_info = info.clone();
         let (job_tx, jobs) = channel();
         let cmds = Engine::start(info, job_tx);
+        #[cfg(target_os = "ios")]
+        spawn_unicast_sweep(sweep_info, wifi.clone());
         Sync {
             cmds,
             jobs,
@@ -261,11 +277,26 @@ impl Sync {
             visible_online: HashSet::new(),
             pending_shadows: HashMap::new(),
             startup_synced: false,
+            #[cfg(target_os = "ios")]
+            wifi,
         }
     }
 
     pub fn running(&self) -> bool {
         self.unsyncable.is_none()
+    }
+
+    /// The shell's transport report, forwarded to the iOS sweep so it stops
+    /// spraying a subnet when this device is not on Wi-Fi.
+    pub(crate) fn set_wifi(&mut self, on: bool) {
+        #[cfg(target_os = "ios")]
+        {
+            self.wifi.store(on, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = on;
+        }
     }
 
     /// Let the next pump send a round at once, rather than finishing out the
@@ -289,6 +320,62 @@ fn local_ip() -> Option<String> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+/// iOS has no multicast entitlement, so the broadcast and multicast beats the
+/// shared announcer sends are dropped at the socket. Unicast is allowed: sweep
+/// the local /24 with the same announcement payload on the discovery port.
+/// Every peer listening there receives it exactly like a broadcast, records
+/// this device and answers with its own card over HTTP `/sync/hello` — so one
+/// packet in either direction makes both devices see each other.
+#[cfg(target_os = "ios")]
+fn spawn_unicast_sweep(info: DeviceInfo, wifi: Arc<AtomicBool>) {
+    std::thread::Builder::new()
+        .name("sync-ios-sweep".into())
+        .spawn(move || {
+            let payload = info.to_json();
+            let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)) else {
+                return;
+            };
+            loop {
+                if wifi.load(Ordering::Relaxed) {
+                    if let Some(local) = local_ip() {
+                        if let Ok(ip) = local.parse::<std::net::Ipv4Addr>() {
+                            if !ip.is_loopback() {
+                                let octets = ip.octets();
+                                // iPhone personal hotspot hands out 172.20.10.0/28;
+                                // scanning past .15 there would leave the subnet
+                                // through the cellular default route.
+                                let last_host: u8 = if octets[0] == 172
+                                    && octets[1] == 20
+                                    && octets[2] == 10
+                                {
+                                    15
+                                } else {
+                                    254
+                                };
+                                for host in 1u8..=last_host {
+                                    let target = std::net::Ipv4Addr::new(
+                                        octets[0], octets[1], octets[2], host,
+                                    );
+                                    if target == ip {
+                                        continue;
+                                    }
+                                    let _ = socket.send_to(
+                                        payload.as_bytes(),
+                                        (target, DISCOVERY_PORT),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        })
+        .ok();
 }
 
 /// `ip` or `ip:port` into a dialable pair, with [`SYNC_PORT`] for a code that
@@ -388,6 +475,11 @@ impl Session {
     /// same LAN will not share. It is a `settings` row, so a rename or a new IP
     /// does not orphan a pairing.
     pub(crate) fn sync_self_info(&self) -> DeviceInfo {
+        let kind = if cfg!(target_os = "ios") {
+            "ios".to_string()
+        } else {
+            DeviceInfo::kind()
+        };
         let id = match self.settings.get(KEY_DEVICE_ID) {
             Some(v) if !v.is_empty() => v.to_string(),
             _ => {
@@ -395,11 +487,7 @@ impl Session {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                format!(
-                    "{}-{:x}",
-                    DeviceInfo::kind(),
-                    nanos ^ (self as *const Session as u64)
-                )
+                format!("{}-{:x}", kind, nanos ^ (self as *const Session as u64))
             }
         };
         let name = match self.settings.get(KEY_DEVICE_NAME) {
@@ -409,7 +497,7 @@ impl Session {
         DeviceInfo {
             id,
             name,
-            kind: DeviceInfo::kind(),
+            kind,
             port: SYNC_PORT,
         }
     }
@@ -937,6 +1025,29 @@ impl Session {
             s.status = format!("正在通过二维码与 {label} 同步…");
         }
         self.sync_send(Cmd::SyncWith(peer))
+    }
+
+    /// Connect to a typed address: fetch the peer's card from `/sync/info`,
+    /// then take the ordinary QR round against it. The fallback for a network
+    /// where neither discovery nor a camera scan is available.
+    pub(crate) fn sync_connect(&mut self, address: &str) -> Result<(), String> {
+        let (host, port) = split_address(address)?;
+        let (status, body) = quire_core::services::sync::transport::http_get_io(
+            &host,
+            port,
+            "/sync/info",
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(3),
+        )
+        .map_err(|e| format!("连不上 {host}:{port} —— {e}"))?;
+        if status != 200 {
+            return Err(format!("{host}:{port} 回答了 HTTP {status}"));
+        }
+        let text = String::from_utf8_lossy(&body);
+        let device = DeviceInfo::from_json(&text)
+            .map_err(|e| format!("{host}:{port} 的回包不是 Quire 设备信息：{e}"))?;
+        let dial = format!("{host}:{port}");
+        self.sync_qr_pull(&device.id, &device.name, &dial)
     }
 
     // ---- the pump ----

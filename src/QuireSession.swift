@@ -667,6 +667,9 @@ final class QuireSession: ObservableObject {
     func syncQrPull(id: String, name: String, address: String) {
         act { $0.syncQrPull(id: id, name: name, address: address) }
     }
+    func syncConnect(_ address: String) {
+        act { $0.syncConnect(address: address) }
+    }
 
     // ─── the floating 撤销 bar ──────────────────────────────────────────────
 
