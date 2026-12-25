@@ -1,0 +1,12 @@
+# ipab build output
+build/
+*.ipa
+
+# Rust
+rust/target/
+
+# IDE / scratch
+.DS_Store
+.idea/
+.vscode/
+.scratch/
