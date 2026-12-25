@@ -64,8 +64,8 @@ M5 再加 `tests/attach_test.rs` 两条（**2 passed**）：写一张 1×1 PNG �
 之前的包 `Payload/QuireIOS.app/` 里只有 `Info.plist`、`PkgInfo`、`QuireIOS`，**没有
 任何 AppIcon** —— 装到桌面就是一格空白。现在：
 
-- `assets/AppIcon.png`（2048²，深炭灰底 `#1A1D21` + 米白纸叠 + 蓝色书签缎带 `#4C8BF5`，
-  和默认主题 `midnight` 同色系）
+- `assets/AppIcon.png`（1024²，白底 + `quire-compose` 的 `ic_launcher_foreground.png`
+  原始黑白页形 logo，与安卓桌面图标一致）
 - `ipa.conf` 里 `ICON="assets/AppIcon.png"`（就这一行改动）
 - ipab 自动切片：`AppIcon60x60@2x/@3x`、`AppIcon76x76`、`@2x`、`AppIcon83.5x83.5@2x`
   五份都在包里，`Info.plist` 也补了 `CFBundleIcons` 与 `CFBundleIcons~ipad`
